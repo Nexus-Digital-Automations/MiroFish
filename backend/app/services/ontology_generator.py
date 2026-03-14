@@ -4,8 +4,11 @@
 """
 
 import json
+import logging
 from typing import Dict, Any, List, Optional
 from ..utils.llm_client import LLMClient
+
+logger = logging.getLogger(__name__)
 
 
 # 本体生成的系统提示词
@@ -202,7 +205,36 @@ class OntologyGenerator:
         
         # 验证和后处理
         result = self._validate_and_process(result)
-        
+
+        # Run QC check
+        try:
+            from .ontology_qc import run_ontology_qc_checklist, generate_qc_fix_instructions
+            qc_report = run_ontology_qc_checklist(result)
+
+            # Retry if critical checks fail (items 1-3)
+            critical_checks = ['entity_count', 'fallback_positions', 'edge_count']
+            if not all(qc_report.checks.get(c, False) for c in critical_checks):
+                logger.warning(f"Ontology QC failed critical checks: {qc_report.warnings}")
+                fix_instructions = generate_qc_fix_instructions(qc_report)
+
+                # Retry with fix instructions
+                retry_messages = messages + [
+                    {"role": "assistant", "content": json.dumps(result)},
+                    {"role": "user", "content": f"QC检查失败，请修正：\n{fix_instructions}\n\n请重新输出完整的JSON。"}
+                ]
+                result = self.llm_client.chat_json(
+                    messages=retry_messages,
+                    temperature=0.1,
+                    max_tokens=4096
+                )
+                result = self._validate_and_process(result)
+
+            # Store QC report in result
+            result['_qc'] = qc_report.to_dict()
+
+        except Exception as e:
+            logger.warning(f"QC check error (non-fatal): {e}")
+
         return result
     
     # 传给 LLM 的文本最大长度（5万字）

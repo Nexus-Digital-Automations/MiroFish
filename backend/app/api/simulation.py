@@ -2709,3 +2709,81 @@ def close_simulation_env():
             "error": str(e),
             "traceback": traceback.format_exc()
         }), 500
+
+
+# ============== 模拟追踪分析接口 ==============
+
+@simulation_bp.route('/<simulation_id>/trace-analytics', methods=['GET'])
+def get_trace_analytics(simulation_id: str):
+    """
+    获取模拟追踪分析报告
+    GET /api/simulation/<simulation_id>/trace-analytics
+
+    Returns action distribution, Gini coefficient, cascade chains,
+    and temporal trends for the given simulation.
+    """
+    try:
+        from ..services.trace_analytics import compute_trace_analytics
+
+        # Fetch all actions for this simulation using the existing runner method
+        actions = SimulationRunner.get_actions(
+            simulation_id=simulation_id,
+            limit=10000,
+        )
+
+        # Convert AgentAction dataclass instances to dicts for the analytics engine
+        action_dicts = [a.to_dict() for a in actions]
+
+        report = compute_trace_analytics(action_dicts)
+
+        return jsonify({
+            "success": True,
+            "data": report.to_dict()
+        })
+
+    except Exception as e:
+        logger.error(f"获取追踪分析失败: {str(e)}")
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        }), 500
+
+
+@simulation_bp.route('/<simulation_id>/export', methods=['GET'])
+def export_simulation(simulation_id: str):
+    """
+    导出模拟完整追踪记录
+    GET /api/simulation/<simulation_id>/export
+    """
+    try:
+        sim = SimulationManager.get_simulation(simulation_id)
+        if not sim:
+            return jsonify({
+                "success": False,
+                "error": f"模拟不存在: {simulation_id}"
+            }), 404
+
+        actions = SimulationRunner.get_actions(
+            simulation_id=simulation_id,
+            limit=100000,
+        )
+        action_dicts = [a.to_dict() for a in actions]
+
+        return jsonify({
+            "success": True,
+            "data": {
+                "simulation_id": simulation_id,
+                "simulation_status": sim.status if hasattr(sim, 'status') else None,
+                "total_actions": len(action_dicts),
+                "actions": action_dicts,
+            }
+        })
+
+    except Exception as e:
+        logger.error(f"导出模拟失败: {str(e)}")
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        }), 500

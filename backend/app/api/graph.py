@@ -603,15 +603,324 @@ def delete_graph(graph_id: str):
         
         builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
         builder.delete_graph(graph_id)
-        
+
         return jsonify({
             "success": True,
             "message": f"图谱已删除: {graph_id}"
         })
-        
+
     except Exception as e:
         return jsonify({
             "success": False,
             "error": str(e),
             "traceback": traceback.format_exc()
+        }), 500
+
+
+# ============== 图谱分析接口 ==============
+
+@graph_bp.route('/analytics/<graph_id>', methods=['GET'])
+def get_graph_analytics(graph_id: str):
+    """
+    获取图谱分析报告（PageRank, 社区, 结构平衡等）
+    GET /api/graph/analytics/<graph_id>
+    """
+    try:
+        if not Config.ZEP_API_KEY:
+            return jsonify({"success": False, "error": "ZEP_API_KEY未配置"}), 500
+
+        from ..services.graph_analytics import compute_full_analytics
+
+        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        graph_data = builder.get_graph_data(graph_id)
+        nodes = graph_data.get("nodes", [])
+        edges = graph_data.get("edges", [])
+
+        report = compute_full_analytics(nodes, edges)
+
+        return jsonify({
+            "success": True,
+            "data": report.to_dict()
+        })
+
+    except Exception as e:
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        }), 500
+
+
+@graph_bp.route('/qc/<graph_id>', methods=['GET'])
+def get_graph_qc(graph_id: str):
+    """
+    获取图谱QC报告（本体健康检查）
+    GET /api/graph/qc/<graph_id>
+    """
+    try:
+        if not Config.ZEP_API_KEY:
+            return jsonify({"success": False, "error": "ZEP_API_KEY未配置"}), 500
+
+        # Get project by graph_id
+        projects = ProjectManager.list_projects(limit=200)
+        project = next((p for p in projects if p.graph_id == graph_id), None)
+
+        if not project or not project.ontology:
+            return jsonify({
+                "success": False,
+                "error": "未找到对应项目或本体定义"
+            }), 404
+
+        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        graph_data = builder.get_graph_data(graph_id)
+        nodes = graph_data.get("nodes", [])
+        edges = graph_data.get("edges", [])
+
+        # Try to use ontology_qc if available; otherwise build a basic QC report
+        try:
+            from ..services.ontology_qc import run_ontology_qc_checklist
+            qc_report = run_ontology_qc_checklist(project.ontology, nodes, edges)
+            qc_data = qc_report.to_dict()
+        except ImportError:
+            # ontology_qc module not yet implemented -- return basic schema completeness
+            from ..services.graph_analytics import compute_schema_completeness, _get_entity_type
+            from collections import Counter
+
+            ontology = project.ontology
+            ontology_entity_types = [et.get("name", "") for et in ontology.get("entity_types", [])]
+            ontology_edge_types = [et.get("name", "") for et in ontology.get("edge_types", [])]
+
+            node_entity_types = [_get_entity_type(n) for n in nodes]
+            edge_type_counts = dict(Counter(e.get("name", "") for e in edges))
+
+            completeness = compute_schema_completeness(
+                node_entity_types, ontology_entity_types, ontology_edge_types, edge_type_counts
+            )
+            qc_data = {
+                "schema_completeness": completeness,
+                "node_count": len(nodes),
+                "edge_count": len(edges),
+                "entity_type_coverage": {
+                    et: sum(1 for t in node_entity_types if t == et)
+                    for et in ontology_entity_types
+                },
+                "edge_type_coverage": {
+                    et: edge_type_counts.get(et, 0)
+                    for et in ontology_edge_types
+                },
+                "note": "Basic QC report (ontology_qc module not yet available)"
+            }
+
+        return jsonify({
+            "success": True,
+            "data": qc_data
+        })
+
+    except Exception as e:
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        }), 500
+
+
+# ============== 导出接口 ==============
+
+@graph_bp.route('/export/<graph_id>', methods=['GET'])
+def export_graph(graph_id: str):
+    """
+    导出图谱数据
+    GET /api/graph/export/<graph_id>?format=csv|json|jsonld
+    """
+    try:
+        if not Config.ZEP_API_KEY:
+            return jsonify({"success": False, "error": "ZEP_API_KEY未配置"}), 500
+
+        export_format = request.args.get('format', 'json').lower()
+
+        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        graph_data = builder.get_graph_data(graph_id)
+        nodes = graph_data.get("nodes", [])
+        edges = graph_data.get("edges", [])
+
+        # Get ontology from project
+        projects = ProjectManager.list_projects(limit=200)
+        project = next((p for p in projects if p.graph_id == graph_id), None)
+        ontology = project.ontology if project else {}
+
+        if export_format == 'csv':
+            import csv
+            import io
+
+            # Nodes CSV
+            nodes_output = io.StringIO()
+            if nodes:
+                fieldnames = ['uuid', 'name', 'labels', 'summary']
+                writer = csv.DictWriter(
+                    nodes_output, fieldnames=fieldnames, extrasaction='ignore'
+                )
+                writer.writeheader()
+                for n in nodes:
+                    writer.writerow({
+                        'uuid': n.get('uuid', ''),
+                        'name': n.get('name', ''),
+                        'labels': '|'.join(n.get('labels', [])),
+                        'summary': n.get('summary', ''),
+                    })
+
+            # Edges CSV
+            edges_output = io.StringIO()
+            if edges:
+                fieldnames = [
+                    'uuid', 'source_node_uuid', 'target_node_uuid',
+                    'name', 'fact', 'valid_at', 'invalid_at', 'expired_at',
+                ]
+                writer = csv.DictWriter(
+                    edges_output, fieldnames=fieldnames, extrasaction='ignore'
+                )
+                writer.writeheader()
+                for e in edges:
+                    writer.writerow({
+                        'uuid': e.get('uuid', ''),
+                        'source_node_uuid': e.get('source_node_uuid', ''),
+                        'target_node_uuid': e.get('target_node_uuid', ''),
+                        'name': e.get('name', ''),
+                        'fact': e.get('fact', ''),
+                        'valid_at': e.get('valid_at', ''),
+                        'invalid_at': e.get('invalid_at', ''),
+                        'expired_at': e.get('expired_at', ''),
+                    })
+
+            return jsonify({
+                "success": True,
+                "nodes_csv": nodes_output.getvalue(),
+                "edges_csv": edges_output.getvalue(),
+                "node_count": len(nodes),
+                "edge_count": len(edges),
+            })
+
+        elif export_format == 'jsonld':
+            # JSON-LD representation
+            context = {
+                "@context": {
+                    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+                    "mirofish": "http://mirofish.ai/ontology/",
+                    "fact": "rdfs:label",
+                    "name": "rdfs:label",
+                }
+            }
+            ld_nodes = []
+            for n in nodes:
+                entity_type = next(
+                    (label for label in n.get('labels', []) if label != 'Entity'),
+                    'Entity',
+                )
+                ld_nodes.append({
+                    "@id": f"mirofish:node/{n.get('uuid', '')}",
+                    "@type": f"mirofish:{entity_type}",
+                    "name": n.get('name', ''),
+                    "rdfs:comment": n.get('summary', ''),
+                })
+
+            ld_edges = []
+            for e in edges:
+                ld_edges.append({
+                    "@id": f"mirofish:edge/{e.get('uuid', '')}",
+                    "@type": f"mirofish:{e.get('name', 'RELATED_TO')}",
+                    "mirofish:source": {
+                        "@id": f"mirofish:node/{e.get('source_node_uuid', '')}"
+                    },
+                    "mirofish:target": {
+                        "@id": f"mirofish:node/{e.get('target_node_uuid', '')}"
+                    },
+                    "fact": e.get('fact', ''),
+                })
+
+            return jsonify({
+                "success": True,
+                "data": {
+                    **context,
+                    "@graph": ld_nodes + ld_edges,
+                },
+            })
+
+        else:  # json (default)
+            return jsonify({
+                "success": True,
+                "data": {
+                    "nodes": nodes,
+                    "edges": edges,
+                    "ontology": ontology,
+                    "graph_id": graph_id,
+                    "node_count": len(nodes),
+                    "edge_count": len(edges),
+                },
+            })
+
+    except Exception as e:
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+        }), 500
+
+
+@graph_bp.route('/propositions/<graph_id>', methods=['GET'])
+def get_propositions(graph_id: str):
+    """
+    获取图谱命题列表（自然语言形式的边集合）
+    GET /api/graph/propositions/<graph_id>
+    """
+    try:
+        if not Config.ZEP_API_KEY:
+            return jsonify({"success": False, "error": "ZEP_API_KEY未配置"}), 500
+
+        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        graph_data = builder.get_graph_data(graph_id)
+        nodes = graph_data.get("nodes", [])
+        edges = graph_data.get("edges", [])
+
+        # Build name map
+        node_name_map = {}
+        for n in nodes:
+            node_name_map[n.get('uuid', '')] = n.get(
+                'name', n.get('summary', 'Unknown')
+            )
+
+        # Generate propositions from edges
+        propositions = []
+        for e in edges:
+            if e.get('expired_at') or e.get('invalid_at'):
+                continue  # Only active edges
+
+            # Use the fact field if available
+            if e.get('fact') and len(e.get('fact', '')) > 5:
+                propositions.append(e['fact'])
+            else:
+                # Generate from source, edge type, target
+                src_name = node_name_map.get(
+                    e.get('source_node_uuid', ''), 'Unknown'
+                )
+                tgt_name = node_name_map.get(
+                    e.get('target_node_uuid', ''), 'Unknown'
+                )
+                edge_type = e.get('name', 'RELATED_TO')
+                verb = edge_type.lower().replace('_', ' ')
+                propositions.append(f"{src_name} {verb} {tgt_name}")
+
+        from datetime import datetime
+        return jsonify({
+            "success": True,
+            "data": {
+                "as_of": datetime.now().isoformat(),
+                "propositions": propositions,
+                "count": len(propositions),
+            },
+        })
+
+    except Exception as e:
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc(),
         }), 500

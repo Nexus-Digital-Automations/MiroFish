@@ -10,6 +10,9 @@
             <div class="report-meta">
               <span class="report-tag">Prediction Report</span>
               <span class="report-id">ID: {{ reportId || 'REF-2024-X92' }}</span>
+              <button v-if="isComplete" class="export-md-btn" @click="exportMarkdown" title="Export as Markdown">
+                ↓ Export Markdown
+              </button>
             </div>
             <h1 class="main-title">{{ reportOutline.title }}</h1>
             <p class="sub-title">{{ reportOutline.summary }}</p>
@@ -1866,9 +1869,35 @@ const truncateText = (text, maxLen) => {
   return text.substring(0, maxLen) + '...'
 }
 
+const exportMarkdown = () => {
+  if (!reportOutline.value) return
+
+  const sections = reportOutline.value.sections || []
+  let md = `# ${reportOutline.value.title}\n\n`
+  if (reportOutline.value.summary) {
+    md += `${reportOutline.value.summary}\n\n---\n\n`
+  }
+
+  sections.forEach((section, idx) => {
+    md += `## ${section.title}\n\n`
+    const content = generatedSections.value[idx + 1]
+    if (content) {
+      md += `${content}\n\n`
+    }
+  })
+
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `report-${reportId || 'mirofish'}.md`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 const renderMarkdown = (content) => {
   if (!content) return ''
-  
+
   // 去掉开头的二级标题（## xxx），因为章节标题已在外层显示
   let processedContent = content.replace(/^##\s+.+\n+/, '')
   
@@ -2365,6 +2394,22 @@ watch(() => props.reportId, (newId) => {
   align-items: center;
   gap: 12px;
   margin-bottom: 24px;
+}
+
+.export-md-btn {
+  margin-left: auto;
+  padding: 5px 12px;
+  font-size: 11px;
+  background: #1a1a2e;
+  border: 1px solid #3a3a5e;
+  color: #9CA3AF;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+}
+.export-md-btn:hover {
+  border-color: #6B7280;
+  color: #e0e0e0;
 }
 
 .report-tag {

@@ -37,12 +37,13 @@
     <main class="content-area">
       <!-- Left Panel: Graph -->
       <div class="panel-wrapper left" :style="leftPanelStyle">
-        <GraphPanel 
+        <GraphPanel
           :graphData="graphData"
           :loading="graphLoading"
           :currentPhase="currentPhase"
           @refresh="refreshGraph"
           @toggle-maximize="toggleMaximize('graph')"
+          @node-selected="onNodeSelected"
         />
       </div>
 
@@ -104,6 +105,7 @@ const currentPhase = ref(-1) // -1: Upload, 0: Ontology, 1: Build, 2: Complete
 const ontologyProgress = ref(null)
 const buildProgress = ref(null)
 const systemLogs = ref([])
+const selectedGraphNode = ref(null)
 
 // Polling timers
 let pollTimer = null
@@ -145,6 +147,11 @@ const addLog = (msg) => {
   if (systemLogs.value.length > 100) {
     systemLogs.value.shift()
   }
+}
+
+// --- Node Selection (Pillar 5 proxy) ---
+const onNodeSelected = (nodeInfo) => {
+  selectedGraphNode.value = nodeInfo
 }
 
 // --- Layout Methods ---

@@ -123,6 +123,14 @@
         </div>
       </div>
       
+      <!-- Agent filter from graph selection -->
+      <div v-if="agentFilter" class="agent-filter-pill">
+        <span class="filter-label">Filtered by:</span>
+        <span class="filter-name">{{ agentFilter.nodeName }}</span>
+        <span class="filter-type">({{ agentFilter.entityType }})</span>
+        <button class="filter-clear" @click="agentFilter = null">✕</button>
+      </div>
+
       <!-- Timeline Feed -->
       <div class="timeline-feed">
         <div class="timeline-axis"></div>
@@ -267,6 +275,64 @@
           <span>Waiting for agent actions...</span>
         </div>
       </div>
+
+      <!-- Trace Analytics Panel (shown after simulation completes) -->
+      <div v-if="traceAnalytics && phase === 2" class="trace-analytics-panel">
+        <div class="trace-title">Simulation Analytics</div>
+
+        <!-- Action distribution -->
+        <div class="trace-section" v-if="traceAnalytics.action_distribution?.percentages">
+          <div class="section-label">Action Distribution</div>
+          <div class="action-bars">
+            <div
+              v-for="(pct, action) in traceAnalytics.action_distribution.percentages"
+              :key="action"
+              class="action-bar-row"
+            >
+              <span class="action-name">{{ action }}</span>
+              <div class="bar-container">
+                <div class="bar-fill" :style="{ width: pct + '%' }"></div>
+              </div>
+              <span class="bar-pct">{{ pct?.toFixed(1) }}%</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Gini coefficient -->
+        <div class="trace-section" v-if="traceAnalytics.gini_coefficient !== undefined">
+          <div class="section-label">Agent Dominance (Gini)</div>
+          <div class="gini-display">
+            <div class="gini-bar">
+              <div class="gini-fill" :style="{ width: (traceAnalytics.gini_coefficient * 100) + '%' }"></div>
+            </div>
+            <span class="gini-value" :class="traceAnalytics.gini_coefficient > 0.7 ? 'warn' : 'ok'">
+              {{ traceAnalytics.gini_coefficient?.toFixed(2) }}
+              <span v-if="traceAnalytics.gini_coefficient > 0.7" class="warn-badge">⚠ Dominated</span>
+            </span>
+          </div>
+          <div v-if="traceAnalytics.gini_interpretation" class="gini-interp">{{ traceAnalytics.gini_interpretation }}</div>
+        </div>
+
+        <!-- Top cascade chains -->
+        <div class="trace-section" v-if="traceAnalytics.cascade_chains?.length > 0">
+          <div class="section-label">Top Cascade Chains</div>
+          <div class="cascade-item" v-for="(chain, i) in traceAnalytics.cascade_chains.slice(0, 3)" :key="i">
+            <span class="cascade-agent">{{ chain.root_agent_name }}</span>
+            →
+            <span class="cascade-stats">{{ chain.fan_out }} responses, depth {{ chain.depth }}</span>
+          </div>
+        </div>
+
+        <!-- OPPOSES trend -->
+        <div class="trace-section" v-if="traceAnalytics.opposes_trend">
+          <div class="section-label">Conflict Trend</div>
+          <div class="trend-display">
+            <span class="trend-icon" v-if="traceAnalytics.opposes_trend === 'rising'">↑ Rising</span>
+            <span class="trend-icon stable" v-else-if="traceAnalytics.opposes_trend === 'stable'">→ Stable</span>
+            <span class="trend-icon falling" v-else>↓ De-escalating</span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Bottom Info / Logs -->
@@ -288,11 +354,12 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { 
-  startSimulation, 
+import {
+  startSimulation,
   stopSimulation,
-  getRunStatus, 
-  getRunStatusDetail
+  getRunStatus,
+  getRunStatusDetail,
+  getTraceAnalytics
 } from '../api/simulation'
 import { generateReport } from '../api/report'
 
@@ -305,7 +372,11 @@ const props = defineProps({
   },
   projectData: Object,
   graphData: Object,
-  systemLogs: Array
+  systemLogs: Array,
+  selectedNode: {
+    type: Object,
+    default: null
+  }
 })
 
 const emit = defineEmits(['go-back', 'next-step', 'add-log', 'update-status'])
@@ -322,11 +393,18 @@ const runStatus = ref({})
 const allActions = ref([]) // 所有动作（增量累积）
 const actionIds = ref(new Set()) // 用于去重的动作ID集合
 const scrollContainer = ref(null)
+const agentFilter = ref(null) // {nodeId, nodeName, entityType} or null
+const traceAnalytics = ref(null)
 
 // Computed
 // 按时间顺序显示动作（最新的在最后面，即底部）
 const chronologicalActions = computed(() => {
-  return allActions.value
+  if (!agentFilter.value) return allActions.value
+  const filterName = (agentFilter.value.nodeName || '').toLowerCase()
+  return allActions.value.filter(a => {
+    const agentName = (a.agent_name || a.user_name || a.author || '').toLowerCase()
+    return agentName.includes(filterName) || filterName.includes(agentName)
+  })
 })
 
 // 各平台动作计数
@@ -449,6 +527,7 @@ const handleStopSimulation = async () => {
       phase.value = 2
       stopPolling()
       emit('update-status', 'completed')
+      loadTraceAnalytics()
     } else {
       addLog(`停止失败: ${res.error || '未知错误'}`)
     }
@@ -523,6 +602,7 @@ const fetchRunStatus = async () => {
         phase.value = 2
         stopPolling()
         emit('update-status', 'completed')
+        loadTraceAnalytics()
       }
     }
   } catch (err) {
@@ -673,6 +753,29 @@ const handleNextStep = async () => {
     isGeneratingReport.value = false
   }
 }
+
+// Load trace analytics after simulation completes
+const loadTraceAnalytics = async () => {
+  try {
+    const res = await getTraceAnalytics(props.simulationId)
+    if (res.data?.success) {
+      traceAnalytics.value = res.data.data
+    }
+  } catch (e) {
+    console.error('Failed to load trace analytics:', e)
+  }
+}
+
+// Watch for selectedNode prop to set agentFilter
+watch(() => props.selectedNode, (newNode) => {
+  if (newNode) {
+    agentFilter.value = {
+      nodeId: newNode.nodeId,
+      nodeName: newNode.nodeName,
+      entityType: newNode.entityType
+    }
+  }
+})
 
 // Scroll log to bottom
 const logContent = ref(null)
@@ -1249,6 +1352,155 @@ onUnmounted(() => {
 .log-time { color: #555; min-width: 75px; }
 .log-msg { color: #BBB; word-break: break-all; }
 .mono { font-family: 'JetBrains Mono', monospace; }
+
+/* Agent Filter Pill */
+.agent-filter-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: #F0EFFF;
+  border: 1px solid #C4B5FD;
+  border-radius: 20px;
+  padding: 4px 14px;
+  font-size: 11px;
+  margin: 8px 24px;
+  color: #6D28D9;
+  width: fit-content;
+}
+
+.filter-label { color: #9CA3AF; }
+.filter-name { font-weight: 600; color: #5B21B6; }
+.filter-type { color: #9CA3AF; }
+
+.filter-clear {
+  background: none;
+  border: none;
+  color: #9CA3AF;
+  cursor: pointer;
+  padding: 0;
+  font-size: 12px;
+  margin-left: 4px;
+  line-height: 1;
+}
+
+.filter-clear:hover { color: #374151; }
+
+/* Trace Analytics Panel */
+.trace-analytics-panel {
+  background: #FAFAFA;
+  border: 1px solid #EAEAEA;
+  border-radius: 8px;
+  padding: 16px;
+  margin: 16px 24px;
+}
+
+.trace-title {
+  font-weight: 700;
+  font-size: 13px;
+  margin-bottom: 14px;
+  color: #111;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.trace-section { margin-bottom: 14px; }
+
+.section-label {
+  display: block;
+  font-size: 9px;
+  color: #999;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.action-bars { display: flex; flex-direction: column; gap: 5px; }
+
+.action-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.action-name {
+  width: 80px;
+  color: #555;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+}
+
+.bar-container {
+  flex: 1;
+  height: 6px;
+  background: #EAEAEA;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.bar-fill { height: 100%; background: #333; border-radius: 3px; }
+
+.bar-pct {
+  width: 40px;
+  text-align: right;
+  color: #999;
+  font-size: 10px;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.gini-display { display: flex; align-items: center; gap: 10px; }
+
+.gini-bar {
+  flex: 1;
+  height: 6px;
+  background: #EAEAEA;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.gini-fill { height: 100%; background: #333; border-radius: 3px; }
+
+.gini-value {
+  font-size: 13px;
+  font-weight: 700;
+  font-family: 'JetBrains Mono', monospace;
+  white-space: nowrap;
+}
+
+.gini-value.warn { color: #D97706; }
+.gini-value.ok { color: #059669; }
+
+.warn-badge {
+  font-size: 9px;
+  background: #FEF3C7;
+  color: #92400E;
+  border: 1px solid #FCD34D;
+  border-radius: 3px;
+  padding: 1px 5px;
+  margin-left: 6px;
+  font-weight: 600;
+}
+
+.gini-interp { font-size: 11px; color: #999; margin-top: 4px; }
+
+.cascade-item {
+  font-size: 12px;
+  padding: 4px 0;
+  color: #555;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cascade-agent { color: #111; font-weight: 600; }
+.cascade-stats { color: #777; }
+
+.trend-display { }
+
+.trend-icon { font-size: 13px; font-weight: 600; color: #DC2626; }
+.trend-icon.stable { color: #9CA3AF; }
+.trend-icon.falling { color: #059669; }
 
 /* Loading spinner for button */
 .loading-spinner-small {

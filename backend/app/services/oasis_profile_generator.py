@@ -855,11 +855,12 @@ class OasisProfileGenerator:
         graph_id: Optional[str] = None,
         parallel_count: int = 5,
         realtime_output_path: Optional[str] = None,
-        output_platform: str = "reddit"
+        output_platform: str = "reddit",
+        analytics_report: Optional[Any] = None,
     ) -> List[OasisAgentProfile]:
         """
         批量从实体生成Agent Profile（支持并行生成）
-        
+
         Args:
             entities: 实体列表
             use_llm: 是否使用LLM生成详细人设
@@ -868,7 +869,9 @@ class OasisProfileGenerator:
             parallel_count: 并行生成数量，默认5
             realtime_output_path: 实时写入的文件路径（如果提供，每生成一个就写入一次）
             output_platform: 输出平台格式 ("reddit" 或 "twitter")
-            
+            analytics_report: GraphAnalyticsReport实例（可选），提供时会用图谱分析
+                计算的influence_weights覆盖LLM猜测的follower_count和karma
+
         Returns:
             Agent Profile列表
         """
@@ -1005,7 +1008,29 @@ class OasisProfileGenerator:
         print(f"\n{'='*60}")
         print(f"人设生成完成！共生成 {len([p for p in profiles if p])} 个Agent")
         print(f"{'='*60}\n")
-        
+
+        # Post-processing: override LLM-guessed social metrics with graph analytics
+        # when an analytics report is provided.  influence_weights maps node_uuid
+        # to a value in [1, 10]; we use it to set follower_count and karma so that
+        # graph-derived importance drives the simulation rather than LLM guesses.
+        if analytics_report and getattr(analytics_report, "influence_weights", None):
+            iw = analytics_report.influence_weights
+            overridden = 0
+            for profile in profiles:
+                if profile is None:
+                    continue
+                uuid = profile.source_entity_uuid
+                if uuid and uuid in iw:
+                    weight = iw[uuid]  # value in [1, 10]
+                    profile.follower_count = int(100 * weight)
+                    profile.karma = int(200 * weight)
+                    overridden += 1
+            if overridden:
+                logger.info(
+                    f"Graph analytics: overrode follower_count/karma for "
+                    f"{overridden}/{len([p for p in profiles if p])} profiles"
+                )
+
         return profiles
     
     def _print_generated_profile(self, entity_name: str, entity_type: str, profile: OasisAgentProfile):

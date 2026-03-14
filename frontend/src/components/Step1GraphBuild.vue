@@ -158,8 +158,88 @@
         <div class="card-content">
           <p class="api-note">POST /api/simulation/create</p>
           <p class="description">图谱构建已完成，请进入下一步进行模拟环境搭建</p>
-          <button 
-            class="action-btn" 
+
+          <!-- QC Scorecard Panel -->
+          <div v-if="qcReport" class="qc-scorecard">
+            <div class="qc-title">
+              <span>Graph Quality Report</span>
+              <span class="qc-badge" :class="qcReport.passed ? 'pass' : 'fail'">
+                {{ qcReport.passed ? '✓ PASSED' : '✗ ISSUES' }}
+              </span>
+            </div>
+
+            <!-- 7-item checklist -->
+            <div class="qc-checklist">
+              <div class="qc-item" v-for="(passed, key) in qcReport.checks" :key="key">
+                <span class="qc-icon" :class="passed ? 'pass' : 'fail'">{{ passed ? '✓' : '✗' }}</span>
+                <span class="qc-label">{{ qcCheckLabel(key) }}</span>
+              </div>
+            </div>
+
+            <!-- Metrics gauges -->
+            <div class="qc-metrics">
+              <div class="qc-metric" v-if="qcReport.schema_completeness !== null && qcReport.schema_completeness !== undefined">
+                <div class="metric-header">
+                  <span class="metric-name">Schema Completeness</span>
+                  <span class="metric-value" :class="qcReport.schema_completeness >= 0.7 ? 'good' : 'warn'">
+                    {{ (qcReport.schema_completeness * 100).toFixed(0) }}%
+                  </span>
+                </div>
+                <div class="metric-bar">
+                  <div class="metric-fill"
+                    :style="{ width: (qcReport.schema_completeness * 100) + '%' }"
+                    :class="qcReport.schema_completeness >= 0.7 ? 'good' : 'warn'"
+                  ></div>
+                </div>
+                <div v-if="qcReport.schema_completeness < 0.7" class="metric-warning">
+                  ⚠ Below 70% threshold — graph may have sparse entity coverage
+                </div>
+              </div>
+
+              <div class="qc-metric" v-if="analyticsData">
+                <div class="metric-header">
+                  <span class="metric-name">Cross-Link Ratio</span>
+                  <span class="metric-value" :class="(analyticsData.cross_link_ratio || 0) >= 0.2 ? 'good' : 'warn'">
+                    {{ ((analyticsData.cross_link_ratio || 0) * 100).toFixed(0) }}%
+                  </span>
+                </div>
+                <div class="metric-bar">
+                  <div class="metric-fill"
+                    :style="{ width: Math.min((analyticsData.cross_link_ratio || 0) * 100, 100) + '%' }"
+                    :class="(analyticsData.cross_link_ratio || 0) >= 0.2 ? 'good' : 'warn'"
+                  ></div>
+                </div>
+                <div v-if="(analyticsData.cross_link_ratio || 0) < 0.2" class="metric-warning">
+                  ⚠ Echo Chamber Risk — less than 20% cross-community connections
+                </div>
+              </div>
+
+              <div class="qc-metric" v-if="analyticsData">
+                <div class="metric-header">
+                  <span class="metric-name">Structural Balance</span>
+                  <span class="metric-value">{{ ((1 - (analyticsData.imbalance_score || 0)) * 100).toFixed(0) }}% stable</span>
+                </div>
+                <div class="qc-communities" v-if="analyticsData.echo_chambers?.length > 0">
+                  <span class="warning-badge">⚠ {{ analyticsData.echo_chambers.length }} Echo Chamber(s) Detected</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Warnings -->
+            <div v-if="qcReport.warnings && qcReport.warnings.length > 0" class="qc-warnings">
+              <div v-for="(w, i) in qcReport.warnings" :key="i" class="qc-warning-item">⚠ {{ w }}</div>
+            </div>
+          </div>
+
+          <!-- Export Buttons -->
+          <div v-if="currentPhase >= 2 && projectData?.graph_id" class="export-buttons">
+            <button class="export-btn" @click="exportCSV">Export CSV</button>
+            <button class="export-btn" @click="exportJSON">Export JSON</button>
+            <button class="export-btn" @click="exportPropositions">Propositions</button>
+          </div>
+
+          <button
+            class="action-btn"
             :disabled="currentPhase < 2 || creatingSimulation"
             @click="handleEnterEnvSetup"
           >
@@ -190,6 +270,7 @@
 import { computed, ref, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { createSimulation } from '../api/simulation'
+import { getGraphQC, getGraphAnalytics } from '../api/graph'
 
 const router = useRouter()
 
@@ -207,6 +288,8 @@ defineEmits(['next-step'])
 const selectedOntologyItem = ref(null)
 const logContent = ref(null)
 const creatingSimulation = ref(false)
+const qcReport = ref(null)
+const analyticsData = ref(null)
 
 // 进入环境搭建 - 创建 simulation 并跳转
 const handleEnterEnvSetup = async () => {
@@ -259,6 +342,49 @@ const formatDate = (dateStr) => {
   const d = new Date(dateStr)
   return d.toLocaleTimeString('en-US', { hour12: false }) + '.' + d.getMilliseconds()
 }
+
+const qcCheckLabel = (key) => {
+  const labels = {
+    'entity_count': 'Entity count (exactly 10)',
+    'fallback_positions': 'Fallback types (Person + Org last)',
+    'edge_count': 'Edge types (6–10)',
+    'actancy_valid': 'Edge actancy valid',
+    'source_targets_defined': 'Source/target types exist',
+    'no_reserved_names': 'No reserved attribute names',
+    'naming_conventions': 'Naming conventions (PascalCase/UPPER_SNAKE)',
+  }
+  return labels[key] || key
+}
+
+const loadQCAndAnalytics = async (graphId) => {
+  try {
+    const [qcRes, analyticsRes] = await Promise.all([
+      getGraphQC(graphId),
+      getGraphAnalytics(graphId)
+    ])
+    if (qcRes.data?.success) qcReport.value = qcRes.data.data
+    if (analyticsRes.data?.success) analyticsData.value = analyticsRes.data.data
+  } catch (e) {
+    console.error('Failed to load QC/analytics:', e)
+  }
+}
+
+const exportCSV = () => {
+  window.open(`/api/graph/export/${props.projectData?.graph_id}?format=csv`, '_blank')
+}
+const exportJSON = () => {
+  window.open(`/api/graph/export/${props.projectData?.graph_id}?format=json`, '_blank')
+}
+const exportPropositions = () => {
+  window.open(`/api/graph/propositions/${props.projectData?.graph_id}`, '_blank')
+}
+
+// Load QC when graph build completes (phase transitions to 2)
+watch(() => props.currentPhase, (newPhase) => {
+  if (newPhase >= 2 && props.projectData?.graph_id) {
+    loadQCAndAnalytics(props.projectData.graph_id)
+  }
+})
 
 // Auto-scroll logs
 watch(() => props.systemLogs.length, () => {
@@ -694,5 +820,123 @@ watch(() => props.systemLogs.length, () => {
 .log-msg {
   color: #CCC;
   word-break: break-all;
+}
+
+/* QC Scorecard */
+.qc-scorecard {
+  background: rgba(15, 15, 30, 0.04);
+  border: 1px solid #E0E0E0;
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 12px;
+  margin-bottom: 12px;
+}
+
+.qc-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 10px;
+  color: #333;
+}
+
+.qc-badge {
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.qc-badge.pass { background: #E8F5E9; color: #2E7D32; }
+.qc-badge.fail { background: #FFEBEE; color: #C62828; }
+
+.qc-checklist { margin-bottom: 12px; }
+
+.qc-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  color: #555;
+}
+
+.qc-icon {
+  font-weight: 700;
+  font-size: 13px;
+  min-width: 14px;
+}
+
+.qc-icon.pass { color: #2E7D32; }
+.qc-icon.fail { color: #C62828; }
+
+.qc-metrics { display: flex; flex-direction: column; gap: 10px; }
+
+.metric-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.metric-name { color: #777; }
+.metric-value.good { color: #2E7D32; font-weight: 600; }
+.metric-value.warn { color: #E65100; font-weight: 600; }
+
+.metric-bar {
+  height: 4px;
+  background: #F0F0F0;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.metric-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 0.5s;
+}
+
+.metric-fill.good { background: #4CAF50; }
+.metric-fill.warn { background: #FF8F00; }
+.metric-warning { font-size: 10px; color: #E65100; margin-top: 3px; }
+
+.qc-communities { margin-top: 4px; }
+.warning-badge {
+  font-size: 10px;
+  background: #FFF3E0;
+  color: #E65100;
+  border: 1px solid #FFCC80;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.qc-warnings { margin-top: 10px; border-top: 1px dashed #EEE; padding-top: 8px; }
+.qc-warning-item { font-size: 11px; color: #E65100; padding: 2px 0; }
+
+/* Export Buttons */
+.export-buttons {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.export-btn {
+  padding: 6px 12px;
+  font-size: 11px;
+  background: #F5F5F5;
+  border: 1px solid #E0E0E0;
+  color: #555;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.2s;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.export-btn:hover {
+  border-color: #999;
+  color: #222;
+  background: #EBEBEB;
 }
 </style>

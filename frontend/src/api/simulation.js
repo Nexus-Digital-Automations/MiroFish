@@ -185,3 +185,11 @@ export const getSimulationHistory = (limit = 20) => {
   return service.get('/api/simulation/history', { params: { limit } })
 }
 
+/**
+ * Get simulation trace analytics
+ * @param {string} simulationId
+ */
+export const getTraceAnalytics = (simulationId) => {
+  return service.get(`/api/simulation/${simulationId}/trace-analytics`)
+}
+

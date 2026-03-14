@@ -68,3 +68,27 @@ export function getProject(projectId) {
     method: 'get'
   })
 }
+
+/**
+ * 获取图谱质量检查报告
+ * @param {String} graphId - 图谱ID
+ * @returns {Promise}
+ */
+export function getGraphQC(graphId) {
+  return service({
+    url: `/api/graph/qc/${graphId}`,
+    method: 'get'
+  })
+}
+
+/**
+ * 获取图谱分析数据（跨链接比率、回音室等）
+ * @param {String} graphId - 图谱ID
+ * @returns {Promise}
+ */
+export function getGraphAnalytics(graphId) {
+  return service({
+    url: `/api/graph/analytics/${graphId}`,
+    method: 'get'
+  })
+}

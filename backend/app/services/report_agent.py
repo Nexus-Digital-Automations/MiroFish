@@ -32,6 +32,138 @@ from .zep_tools import (
 logger = get_logger('mirofish.report_agent')
 
 
+def build_metrics_brief(simulation_id: str, graph_id: str) -> str:
+    """Build a metrics brief from graph analytics and trace analytics to inject into report prompt.
+
+    This function is called before report generation to provide the LLM with
+    quantitative context about the knowledge graph structure and simulation
+    dynamics.  All failures are caught internally so that a missing analytics
+    module never blocks report generation.
+
+    Args:
+        simulation_id: The simulation identifier used to fetch trace data.
+        graph_id: The Zep graph identifier used to fetch graph analytics.
+
+    Returns:
+        A formatted multi-line string summarising key metrics, or an empty
+        string if no metrics could be gathered.
+    """
+    lines: list[str] = ["=== KNOWLEDGE GRAPH & SIMULATION METRICS ===", ""]
+
+    # ------------------------------------------------------------------
+    # Graph analytics
+    # ------------------------------------------------------------------
+    try:
+        from .graph_analytics import compute_full_analytics
+        from .graph_builder import GraphBuilderService
+        from ..config import Config
+
+        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        graph_data = builder.get_graph_data(graph_id)
+        nodes = graph_data.get("nodes", [])
+        edges = graph_data.get("edges", [])
+
+        analytics = compute_full_analytics(nodes, edges)
+
+        # Top 3 nodes by influence weight
+        top_nodes = sorted(
+            [(uuid, weight) for uuid, weight in analytics.influence_weights.items()],
+            key=lambda x: x[1],
+            reverse=True,
+        )[:3]
+
+        node_name_map = {
+            n.get("uuid", ""): n.get("name", n.get("summary", "Unknown"))
+            for n in nodes
+        }
+        top_node_names = [
+            (node_name_map.get(uuid, uuid[:8]), weight) for uuid, weight in top_nodes
+        ]
+
+        lines.append("GRAPH METRICS:")
+        lines.append(
+            f"- Nodes: {analytics.node_count} | Edges: {analytics.edge_count}"
+        )
+        lines.append(
+            f"- Communities: {len(set(analytics.communities.values()))} "
+            f"| Modularity Q: {analytics.modularity_q:.3f}"
+        )
+        lines.append(
+            f"- Cross-link ratio: {analytics.cross_link_ratio:.3f} "
+            f"(echo chamber threshold: < 0.20)"
+        )
+        lines.append(
+            f"- Structural imbalance: {analytics.imbalance_score:.3f} "
+            f"(0=stable, 1=fully imbalanced)"
+        )
+        if top_node_names:
+            top_str = ", ".join(
+                [f"{name} ({w:.1f})" for name, w in top_node_names]
+            )
+            lines.append(f"- Top 3 influential nodes: {top_str}")
+        if analytics.echo_chambers:
+            lines.append(
+                f"- Echo chambers detected: communities {analytics.echo_chambers}"
+            )
+        lines.append("")
+
+    except Exception as e:
+        logger.warning(f"Could not fetch graph analytics for report: {e}")
+
+    # ------------------------------------------------------------------
+    # Trace analytics
+    # ------------------------------------------------------------------
+    try:
+        from .trace_analytics import compute_trace_analytics
+        from .simulation_runner import SimulationRunner
+
+        actions = SimulationRunner.get_all_actions(simulation_id=simulation_id)
+
+        if actions:
+            action_dicts = [a.to_dict() for a in actions]
+            trace = compute_trace_analytics(action_dicts)
+
+            lines.append("SIMULATION TRACE METRICS:")
+            lines.append(
+                f"- Total actions: {trace.total_actions} "
+                f"| Unique agents: {trace.unique_agents}"
+            )
+            lines.append(
+                f"- Gini coefficient: {trace.gini_coefficient:.3f} "
+                f"({trace._interpret_gini()})"
+            )
+
+            if trace.cascade_chains:
+                top_chain = trace.cascade_chains[0]
+                lines.append(
+                    f"- Deepest cascade: depth {top_chain.depth}, "
+                    f"fan-out {top_chain.fan_out}, "
+                    f"triggered by {top_chain.root_agent_name}"
+                )
+
+            pcts = trace.action_distribution.get("percentages")
+            if pcts:
+                dist_str = ", ".join(
+                    [
+                        f"{k} {v:.0f}%"
+                        for k, v in sorted(pcts.items(), key=lambda x: -x[1])[:4]
+                    ]
+                )
+                lines.append(f"- Action distribution: {dist_str}")
+
+            lines.append(f"- OPPOSES trend: {trace.opposes_trend}")
+            lines.append("")
+
+    except Exception as e:
+        logger.warning(f"Could not fetch trace analytics for report: {e}")
+
+    # Return empty string when nothing was collected
+    if len(lines) <= 2:
+        return ""
+
+    return "\n".join(lines)
+
+
 class ReportLogger:
     """
     Report Agent 详细日志记录器
@@ -1163,6 +1295,25 @@ class ReportAgent:
             progress_callback("planning", 30, "正在生成报告大纲...")
         
         system_prompt = PLAN_SYSTEM_PROMPT
+
+        # Inject quantitative metrics brief into the planning prompt
+        metrics_brief = ""
+        try:
+            metrics_brief = build_metrics_brief(self.simulation_id, self.graph_id)
+        except Exception as e:
+            logger.warning(f"Could not build metrics brief for planning: {e}")
+
+        if metrics_brief:
+            system_prompt += (
+                f"\n\n{metrics_brief}\n\n"
+                "You MUST cite specific metric numbers from the above data in the report.\n\n"
+                "The report MUST include these additional sections:\n"
+                '- "Knowledge Graph Health": Discuss schema_completeness, cross_link_ratio, '
+                "and any echo chambers detected. Use the exact metric numbers provided.\n"
+                '- "Simulation Dynamics": Analyze Gini coefficient, cascade chains, '
+                "action distribution, and OPPOSES trend. Cite specific numbers."
+            )
+
         user_prompt = PLAN_USER_PROMPT_TEMPLATE.format(
             simulation_requirement=self.simulation_requirement,
             total_nodes=context.get('graph_statistics', {}).get('total_nodes', 0),
@@ -1258,6 +1409,23 @@ class ReportAgent:
             section_title=section.title,
             tools_description=self._get_tools_description(),
         )
+
+        # Inject metrics brief into section generation prompt
+        if not hasattr(self, '_metrics_brief_cache'):
+            try:
+                self._metrics_brief_cache = build_metrics_brief(
+                    self.simulation_id, self.graph_id
+                )
+            except Exception as e:
+                logger.warning(f"Could not build metrics brief for section: {e}")
+                self._metrics_brief_cache = ""
+
+        if self._metrics_brief_cache:
+            system_prompt += (
+                f"\n\n{self._metrics_brief_cache}\n\n"
+                "When writing this section, you MUST cite specific metric numbers "
+                "from the above data where relevant."
+            )
 
         # 构建用户prompt - 每个已完成章节各传入最大4000字
         if previous_sections:
