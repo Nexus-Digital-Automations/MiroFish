@@ -10,6 +10,13 @@ Thumbs.db
 .env.test
 .env.production
 
+# 密钥与证书
+*.key
+*.pem
+*.p12
+*credentials*
+*secrets*
+
 # Python
 __pycache__/
 *.py[cod]
@@ -58,3 +65,6 @@ backend/uploads/
 
 # Docker 数据
 data/
+
+# Git worktrees
+.worktrees/
